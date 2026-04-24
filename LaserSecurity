@@ -1,0 +1,414 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include "SPIFFS.h"
+
+const char* ssid = "FarmSecuritySystem";
+const char* password = "12345678";
+
+WebServer server(80);
+
+// LOGIN
+bool loggedIn = false;
+String USER = "admin";
+String PASS = "admin123";
+
+// PINS
+int ldrPin = 34;
+int buzzer = 26;
+int led = 25;
+
+int threshold = 1500;
+
+String status = "SAFE";
+String lastStatus = "";
+
+// ===== TIME =====
+String getTime() {
+  unsigned long s = millis() / 1000;
+  int h = s / 3600;
+  int m = (s % 3600) / 60;
+  int sec = s % 60;
+
+  char buf[20];
+  sprintf(buf, "%02d:%02d:%02d", h, m, sec);
+  return String(buf);
+}
+
+// ===== LOG SYSTEM (STABLE) =====
+void saveLog(String data) {
+
+  String logs[50];
+  int count = 0;
+
+  File file = SPIFFS.open("/logs.txt");
+
+  if (file) {
+    while (file.available() && count < 50) {
+      logs[count++] = file.readStringUntil('\n');
+    }
+    file.close();
+  }
+
+  // shift logs up (remove oldest)
+  if (count >= 50) {
+    for (int i = 1; i < 50; i++) {
+      logs[i - 1] = logs[i];
+    }
+    count = 49;
+  }
+
+  // add new log
+  logs[count++] = "[" + getTime() + "] " + data;
+
+  // rewrite file
+  File w = SPIFFS.open("/logs.txt", FILE_WRITE);
+  if (w) {
+    for (int i = 0; i < count; i++) {
+      w.println(logs[i]);
+    }
+    w.close();
+  }
+}
+
+String getLogs() {
+  File file = SPIFFS.open("/logs.txt");
+
+  if (!file) return "<div>No logs yet</div>";
+
+  String output = "";
+
+  while (file.available()) {
+    String line = file.readStringUntil('\n');
+
+    if (line.length() > 0) {
+      output += "<div class='log-item'>" + line + "</div>";
+    }
+  }
+
+  file.close();
+  return output;
+}
+
+// ===== UI =====
+
+String loginPage = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<style>
+body {
+  margin:0;
+  font-family:Arial;
+  background:#f1f5f9;
+  display:flex;
+  justify-content:center;
+  align-items:center;
+  min-height:100vh;
+}
+
+.box {
+  background:white;
+  padding:24px;
+  border-radius:14px;
+  width:90%;
+  max-width:340px;
+  box-shadow:0 4px 12px rgba(0,0,0,0.08);
+}
+
+h2 {
+  margin-bottom:10px;
+  color:#1e293b;
+}
+
+input {
+  width:100%;
+  padding:12px;
+  margin-top:12px;
+  border:1px solid #cbd5e1;
+  border-radius:8px;
+  font-size:14px;
+  box-sizing:border-box;
+}
+
+button {
+  width:100%;
+  padding:12px;
+  margin-top:16px;
+  background:#2563eb;
+  color:white;
+  border:none;
+  border-radius:8px;
+  font-weight:bold;
+}
+
+#msg {
+  margin-top:10px;
+  color:#dc2626;
+  font-size:13px;
+}
+</style>
+</head>
+
+<body>
+
+<div class="box">
+<h2>System Login</h2>
+<input id="u" placeholder="Username">
+<input id="p" type="password" placeholder="Password">
+<button onclick="login()">Login</button>
+<p id="msg"></p>
+</div>
+
+<script>
+function login(){
+ fetch('/login?u='+u.value+'&p='+p.value)
+ .then(r=>r.text())
+ .then(d=>{
+   if(d=="OK") location.reload();
+   else msg.innerHTML="Invalid credentials";
+ });
+}
+</script>
+
+</body>
+</html>
+)rawliteral";
+
+String webpage = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+<style>
+body {
+  margin:0;
+  font-family:Arial;
+  background:#f1f5f9;
+  color:#1e293b;
+}
+
+.header {
+  text-align:center;
+  padding:18px;
+  background:white;
+  border-bottom:1px solid #e2e8f0;
+  font-weight:bold;
+  font-size:16px;
+}
+
+.container {
+  max-width:500px;
+  margin:auto;
+  padding:16px;
+}
+
+.card {
+  background:white;
+  padding:18px;
+  margin-bottom:14px;
+  border-radius:14px;
+  box-shadow:0 2px 6px rgba(0,0,0,0.05);
+}
+
+.status {
+  text-align:center;
+  padding:14px;
+  border-radius:10px;
+  font-weight:bold;
+  font-size:16px;
+}
+
+.safe {
+  background:#dcfce7;
+  color:#166534;
+}
+
+.detected {
+  background:#fee2e2;
+  color:#991b1b;
+}
+
+.actions button {
+  margin-top:10px;
+}
+
+button {
+  width:100%;
+  padding:12px;
+  border:none;
+  border-radius:10px;
+  background:#2563eb;
+  color:white;
+  font-weight:600;
+  font-size:14px;
+}
+
+button.secondary {
+  background:#64748b;
+}
+
+.logs {
+  border:1px solid #e2e8f0;
+  border-radius:10px;
+  height:220px;
+  overflow:auto;
+  padding:10px;
+  background:#f8fafc;
+}
+
+.log-item {
+  padding:6px;
+  border-bottom:1px solid #e2e8f0;
+  font-size:13px;
+}
+
+@media (max-width:480px){
+  .header { font-size:14px; }
+  .status { font-size:14px; }
+}
+</style>
+
+</head>
+
+<body>
+
+<div class="header">Smart Farming Security System</div>
+
+<div class="container">
+
+<div class="card">
+<div id="status" class="status safe">Loading...</div>
+</div>
+
+<div class="card actions">
+<button onclick="clearLogs()">Clear Logs</button>
+<button onclick="logout()" class="secondary">Logout</button>
+</div>
+
+<div class="card">
+<h3>Activity Logs</h3>
+<div class="logs" id="logs"></div>
+</div>
+
+</div>
+
+<script>
+function update(){
+
+fetch('/status')
+.then(r=>r.json())
+.then(d=>{
+  const s=document.getElementById("status");
+
+  if(d.status=="DETECTED"){
+    s.innerHTML="Animal Detected";
+    s.className="status detected";
+  } else {
+    s.innerHTML="Area Secure";
+    s.className="status safe";
+  }
+});
+
+fetch('/logs')
+.then(r=>r.text())
+.then(d=>{
+  document.getElementById("logs").innerHTML=d;
+});
+
+}
+
+setInterval(update,1000);
+
+function logout(){
+ fetch('/logout').then(()=>location.reload());
+}
+
+function clearLogs(){
+ fetch('/clear').then(()=>update());
+}
+</script>
+
+</body>
+</html>
+)rawliteral";
+
+// ===== ROUTES =====
+
+void handleRoot(){
+  if(!loggedIn) server.send(200,"text/html",loginPage);
+  else server.send(200,"text/html",webpage);
+}
+
+void handleLogin(){
+  if(server.arg("u")==USER && server.arg("p")==PASS){
+    loggedIn=true;
+    server.send(200,"text/plain","OK");
+  } else server.send(200,"text/plain","FAIL");
+}
+
+void handleLogout(){
+  loggedIn=false;
+  server.send(200,"text/plain","OUT");
+}
+
+void handleStatus(){
+  server.send(200,"application/json","{\"status\":\""+status+"\"}");
+}
+
+void handleLogs(){
+  server.send(200,"text/html",getLogs());
+}
+
+void handleClear(){
+  SPIFFS.remove("/logs.txt");
+  server.send(200,"text/plain","CLEARED");
+}
+
+// ===== SETUP =====
+
+void setup(){
+  Serial.begin(115200);
+
+  pinMode(buzzer,OUTPUT);
+  pinMode(led,OUTPUT);
+
+  WiFi.softAP(ssid,password);
+
+  SPIFFS.begin(true);
+
+  server.on("/",handleRoot);
+  server.on("/login",handleLogin);
+  server.on("/logout",handleLogout);
+  server.on("/status",handleStatus);
+  server.on("/logs",handleLogs);
+  server.on("/clear",handleClear);
+
+  server.begin();
+}
+
+// ===== LOOP =====
+
+void loop(){
+
+  int val = analogRead(ldrPin);
+
+  if(val < threshold){
+    status = "DETECTED";
+    digitalWrite(buzzer,HIGH);
+    digitalWrite(led,HIGH);
+  } else {
+    status = "SAFE";
+    digitalWrite(buzzer,LOW);
+    digitalWrite(led,LOW);
+  }
+
+  if(status != lastStatus){
+    saveLog(status);
+    lastStatus = status;
+  }
+
+  server.handleClient();
+  delay(20);
+}
